@@ -1,4 +1,4 @@
-import webpush from "web-push";
+import { setVapidDetails, sendNotification } from "web-push";
 import { createClient } from "@supabase/supabase-js";
 
 import * as assist from "./nesta-web/nesta-web/functions/api/assist.js";
@@ -12,7 +12,7 @@ const routes = { assist, config, interview, tts, tutor, vision };
 
 const REMINDERS = [
   "Your 60-second voice diary is waiting. Keep your streak going.",
-  "Quick 30-second check: “I went”, but “I didn’t go”.",
+  "Quick 30-second check: â€œI wentâ€, but â€œI didnâ€™t goâ€.",
 ];
 
 const memorySubs = new Map();
@@ -34,7 +34,7 @@ function webPushReady(env) {
   const subject = (env.VAPID_SUBJECT || "mailto:reminders@nesta.app").trim();
   if (!pub || !priv) return false;
   try {
-    webpush.setVapidDetails(subject, pub, priv);
+    setVapidDetails(subject, pub, priv);
     return true;
   } catch (err) {
     console.warn("[push] invalid VAPID configuration:", err?.message || err);
@@ -150,7 +150,7 @@ async function handlePushTest(request, env) {
   lastTestPush.set(subscription.endpoint, now);
 
   try {
-    await webpush.sendNotification(
+    await sendNotification(
       subscription,
       JSON.stringify({ title: "NESTA", body: REMINDERS[0] })
     );
@@ -208,7 +208,7 @@ async function runPushScheduler(env) {
 
     const body = REMINDERS[now.getUTCDate() % REMINDERS.length];
     try {
-      await webpush.sendNotification(row.subscription, JSON.stringify({ title: "NESTA", body }));
+      await sendNotification(row.subscription, JSON.stringify({ title: "NESTA", body }));
       if (sb) {
         await sb.from("push_subscriptions").update({ last_sent_date: date }).eq("endpoint", row.endpoint);
       } else {
