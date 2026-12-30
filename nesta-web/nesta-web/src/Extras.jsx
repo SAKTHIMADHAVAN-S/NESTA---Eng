@@ -1,12 +1,14 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Copy, Volume2, Mic, Square, Send } from "lucide-react";
+import { getSupabase, fetchDiaryEntries, insertDiaryEntry } from "./supabase.js";
+import { speakNatural, stopSpeaking } from "./voice.js";
 
 const card = "rounded-2xl border border-slate-200/60 bg-white/80 backdrop-blur-md p-4 space-y-2";
 const btn = "flex items-center gap-2 rounded-full px-4 py-2 text-sm font-semibold active:scale-95 disabled:opacity-40";
 const solid = `${btn} bg-indigo-950 text-white`;
 const field = "w-full rounded-xl border border-slate-200 bg-white p-3";
 const grad = "linear-gradient(135deg,#06B6D4,#7C3AED,#F97316)";
-const speak = t => { if (!window.speechSynthesis) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = "en-IN"; speechSynthesis.speak(u); };
+const speak = (t) => speakNatural(t);
 const local = (m, l) => m[l] || "Demo mode: this appears in your language once Gemini is connected.";
 const MEANING = { ta: "அனுப்பியவர் கூட்டத்தில் கலந்துகொள்ள முடியுமா என்று உறுதி செய்யக் கேட்கிறார்.", ml: "മീറ്റിംഗിൽ പങ്കെടുക്കാൻ കഴിയുമോ എന്ന് ഉറപ്പിക്കാൻ ആവശ്യപ്പെടുന്നു.", te: "మీరు సమావేశానికి రాగలరా అని నిర్ధారించమని అడుగుతున్నారు.", hi: "भेजने वाला पूछ रहा है कि क्या आप मीटिंग में आ सकते हैं।", mr: "तुम्ही बैठकीला येऊ शकता का, हे कळवायला सांगत आहेत." };
 const HINT = { ta: "ஒரு முழு வாக்கியத்தில் பதில் சொல்லுங்கள். இப்படித் தொடங்கலாம்:", ml: "ഒരു പൂർണ്ണ വാക്യത്തിൽ മറുപടി പറയൂ. ഇങ്ങനെ തുടങ്ങാം:", te: "పూర్తి వాక్యంలో జవాబు చెప్పండి. ఇలా మొదలుపెట్టవచ్చు:", hi: "पूरे वाक्य में जवाब दीजिए। ऐसे शुरू कर सकते हैं:", mr: "पूर्ण वाक्यात उत्तर द्या. अशी सुरुवात करा:" };
@@ -26,7 +28,7 @@ function useVoice(onText) {
   const start = () => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { setErr("Voice is not supported here. Type instead."); return false; }
-    window.speechSynthesis?.cancel();
+    stopSpeaking();
     const r = new SR(); sr.current = r; r.lang = "en-IN"; r.continuous = true;
     r.onresult = e => { for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) onText(e.results[i][0].transcript.trim()); };
     r.onerror = e => { if (!["no-speech", "aborted"].includes(e.error)) { want.current = false; setErr("Microphone stopped. Check permission and connection."); } };
@@ -82,7 +84,7 @@ export function Roleplay({ lang, track }) {
     const r = await assist({ kind: "roleplay", text: said, scene: story[0], history: log, language: lang });
     if (id !== run.current) return;
     const stuck = !r && said.split(/\s+/).length < 4; // demo branching: short answers get a retry
-    const next = r ? r.line : stuck ? "Could you tell me a little more?" : story[2][step + 1] || "Wonderful. That completes this scene!";
+    const next = r ? r.line : stuck ? `Try a full sentence starting with "${story[3]}..." so you can practise clearly.` : story[2][step + 1] || "Wonderful. That completes this scene!";
     if (!r && !stuck) setStep(step + 1);
     setHint(r ? r.hint || false : stuck); setLog(l => [...l, `You: ${said}`, next]); setText(""); setBusy(false); speak(next);
   };
@@ -101,9 +103,30 @@ export function Roleplay({ lang, track }) {
 
 const loadDiary = () => { try { return JSON.parse(localStorage.getItem("nesta-diary")) || []; } catch { return []; } };
 const tidy = s => { const t = s.replace(/\b(um+|uh+)\b/gi, "").replace(/\bi am agree\b/gi, "I agree").replace(/\bdidn't went\b/gi, "didn't go").replace(/\bi\b/g, "I").replace(/\s+/g, " ").trim(); return t && t[0].toUpperCase() + t.slice(1).replace(/([^.!?])$/, "$1."); };
-export function VoiceDiary({ lang }) {
+export function VoiceDiary({ lang, user }) {
   const [raw, setRaw] = useState(""), [left, setLeft] = useState(60), [entries, setEntries] = useState(loadDiary), [busy, setBusy] = useState(false);
   const v = useVoice(add(setRaw));
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    let channel = null;
+    (async () => {
+      const remote = await fetchDiaryEntries(user.id);
+      if (active && remote) setEntries(remote);
+      const sb = await getSupabase();
+      if (!active || !sb) return;
+      channel = sb
+        .channel(`diary:${user.id}`)
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: "diary_entries", filter: `user_id=eq.${user.id}` }, (payload) => {
+          const row = payload.new;
+          if (!row) return;
+          const mapped = { id: row.id, date: row.date_label, raw: row.raw, polished: row.polished, demo: row.demo };
+          setEntries((prev) => prev.some((e) => e.id && e.id === mapped.id) ? prev : [mapped, ...prev].slice(0, 30));
+        })
+        .subscribe();
+    })();
+    return () => { active = false; if (channel) getSupabase().then((sb) => sb?.removeChannel(channel)); };
+  }, [user]);
   useEffect(() => {
     if (!v.on) return;
     const end = Date.now() + left * 1000;
@@ -113,7 +136,10 @@ export function VoiceDiary({ lang }) {
   const save = async () => {
     setBusy(true);
     const r = await assist({ kind: "journal", text: raw, language: lang });
-    const list = [{ date: new Date().toLocaleDateString("en-IN"), raw, polished: r?.polished || tidy(raw), demo: !r }, ...entries].slice(0, 30);
+    const entry = { date: new Date().toLocaleDateString("en-IN"), raw, polished: r?.polished || tidy(raw), demo: !r };
+    const saved = user ? await insertDiaryEntry(user.id, entry) : null;
+    const next = saved || entry;
+    const list = [next, ...entries.filter((e) => !next.id || e.id !== next.id)].slice(0, 30);
     setEntries(list); try { localStorage.setItem("nesta-diary", JSON.stringify(list)); } catch { /* storage blocked */ }
     setRaw(""); setLeft(60); setBusy(false);
   };

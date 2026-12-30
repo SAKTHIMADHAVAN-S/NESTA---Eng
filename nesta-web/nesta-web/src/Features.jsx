@@ -1,11 +1,13 @@
 import React, { useState, useRef, useEffect } from "react";
-import { Camera, Upload, Mic, MicOff, Hand, Volume2, Sparkles } from "lucide-react";
+import { Camera, Upload, Mic, MicOff, Hand, Volume2, Sparkles, Send } from "lucide-react";
+import { getSupabase } from "./supabase.js";
+import { speakNatural, stopSpeaking } from "./voice.js";
 
 const card = "rounded-2xl border border-slate-200/60 bg-white/80 backdrop-blur-md p-4";
 const btn = "rounded-full px-4 py-2 text-sm font-semibold active:scale-95 disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-500";
 const solid = `${btn} bg-indigo-950 text-white`;
 const grad = "linear-gradient(135deg,#06B6D4,#7C3AED,#F97316)";
-const speak = t => { if (!window.speechSynthesis) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = "en-IN"; speechSynthesis.speak(u); };
+const speak = (t) => speakNatural(t);
 const Line = ({ t }) => <p className="flex justify-between gap-2">{t}<button onClick={() => speak(t)} aria-label="Play"><Volume2 size={18} className="text-violet-700" /></button></p>;
 const pick = (map, lang) => map[lang] || "Demo mode: this note appears in your language once Gemini is connected.";
 const EXPLAIN = { ta: "தினமும் பயன்படும் வாக்கியங்கள். சத்தமாகச் சொல்லிப் பழகுங்கள்.", ml: "ദിവസവും ഉപയോഗിക്കുന്ന വാക്യങ്ങൾ. ഉറക്കെ പറഞ്ഞു പരിശീലിക്കൂ.", te: "రోజూ వాడే వాక్యాలు. గట్టిగా పలికి సాధన చేయండి.", hi: "रोज़ काम आने वाले वाक्य। इन्हें ज़ोर से बोलकर अभ्यास करें।", mr: "रोज वापरली जाणारी वाक्ये. मोठ्याने बोलून सराव करा." };
@@ -83,12 +85,12 @@ const FILLERS = ["um+", "uh+", "like", "actually", "you know"];
 export function InterviewLab({ lang }) {
   const [role, setRole] = useState(""), [answers, setAnswers] = useState([]), [text, setText] = useState(""), [rec, setRec] = useState(false), [err, setErr] = useState("");
   const sr = useRef(null), qs = ROLES[role], n = answers.length;
-  useEffect(() => { if (role && n < 5) speak(ROLES[role][n]); return () => { sr.current?.abort(); window.speechSynthesis?.cancel(); }; }, [role, n]);
+  useEffect(() => { if (role && n < 5) speak(ROLES[role][n]); return () => { sr.current?.abort(); stopSpeaking(); }; }, [role, n]);
   const mic = () => {
     if (rec) return sr.current.stop();
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) return setErr("Voice is not supported here. Type your answer.");
-    speechSynthesis.cancel();
+    stopSpeaking();
     const r = new SR(); sr.current = r; r.lang = "en-IN"; r.continuous = true;
     let base = text;
     r.onresult = e => setText(`${base} ${[...e.results].map(x => x[0].transcript).join(" ")}`.trim());
@@ -130,21 +132,93 @@ function sendAudioStream(stream) { /* stream?.getTracks().forEach(t => peerConne
 const ROOMS = [["Daily Casual Chat: Beginners", "School"], ["Story Circle", "School"], ["Placement GD Practice", "College"], ["Campus Small Talk", "College"], ["Client Call Rehearsal", "Working"], ["Coffee Break English", "Working"]];
 const PROMPTS = ["What made you smile this week?", "Do you agree? Tell the group why.", "Ask the person on your left a question."];
 
-export function Rooms({ track }) {
+export function Rooms({ track, user }) {
   const [room, setRoom] = useState(null), [muted, setMuted] = useState(true), [hand, setHand] = useState(false), [t, setT] = useState(0);
-  useEffect(() => { if (!room) return; const id = setInterval(() => setT(x => x + 1), 1000); return () => clearInterval(id); }, [room]);
+  const [liveMode, setLiveMode] = useState(false), [members, setMembers] = useState([]), [chat, setChat] = useState([]), [draft, setDraft] = useState("");
+  const chanRef = useRef(null);
+  const meName = (user?.user_metadata?.full_name || user?.email?.split("@")[0] || "Guest").slice(0, 24);
+  const myKeyRef = useRef(user?.id || `guest-${Math.random().toString(36).slice(2, 8)}`);
+
+  useEffect(() => {
+    if (!room) return;
+    const id = setInterval(() => setT(x => x + 1), 1000);
+    return () => clearInterval(id);
+  }, [room]);
+
+  useEffect(() => {
+    if (!room) return;
+    let active = true;
+    let ch = null;
+    (async () => {
+      const sb = await getSupabase();
+      if (!active || !sb) { setLiveMode(false); return; }
+      const slug = room.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      ch = sb.channel(`nesta-room:${slug}`, { config: { presence: { key: myKeyRef.current } } });
+      chanRef.current = ch;
+      ch.on("presence", { event: "sync" }, () => {
+        const state = ch.presenceState();
+        const list = Object.entries(state).map(([key, metas]) => ({ key, ...(metas[0] || {}) }));
+        if (active) setMembers(list);
+      });
+      ch.on("broadcast", { event: "msg" }, ({ payload }) => {
+        if (active && payload?.text) setChat(prev => [...prev.slice(-29), payload]);
+      });
+      ch.subscribe(async (status) => {
+        if (status === "SUBSCRIBED" && active) {
+          setLiveMode(true);
+          await ch.track({ name: meName, hand: false, muted: true });
+        }
+      });
+    })();
+    return () => {
+      active = false;
+      chanRef.current = null;
+      if (ch) getSupabase().then(sb => sb?.removeChannel(ch));
+      setLiveMode(false);
+      setMembers([]);
+      setChat([]);
+    };
+  }, [room, meName]);
+
+  useEffect(() => {
+    if (liveMode && chanRef.current) {
+      chanRef.current.track({ name: meName, hand, muted }).catch(() => {});
+    }
+  }, [hand, muted, liveMode, meName]);
+
+  const sendMsg = () => {
+    const text = draft.trim().slice(0, 300);
+    if (!text || !chanRef.current) return;
+    const payload = { id: `${Date.now()}-${Math.random()}`, name: meName, text };
+    chanRef.current.send({ type: "broadcast", event: "msg", payload }).catch(() => {});
+    setChat(prev => [...prev.slice(-29), payload]);
+    setDraft("");
+  };
+
   if (!room) return <section className="space-y-3">{ROOMS.filter(r => track.startsWith(r[1])).map(([name]) => <div key={name} className={`${card} flex items-center`}>
-    <div className="mr-auto"><b>{name}</b><p className="text-xs text-slate-500">Simulated room, 3 sample voices</p></div>
-    <button onClick={async () => { setT(0); setRoom({ name, ...(await joinPracticeRoom(name)) }); }} className={solid}>Preview</button></div>)}</section>;
+    <div className="mr-auto"><b>{name}</b><p className="text-xs text-slate-500">Live room with Nesta co-host</p></div>
+    <button onClick={async () => { setT(0); setRoom({ name, ...(await joinPracticeRoom(name)) }); }} className={solid}>Join</button></div>)}</section>;
   const phase = t % 30, talking = phase < 18 ? Math.floor(phase / 6) : -1, quiet = phase - 18;
+  const shown = liveMode && members.length ? members : [...room.peers.map((name, i) => ({ key: `p-${i}`, name, hand: false, muted: i !== talking })), { key: myKeyRef.current, name: "You", hand, muted }];
   return <section className="space-y-3">
     <h2 className="font-bold">{room.name}</h2>
-    <p className="text-xs text-slate-500">Simulation: no real people, and your microphone is not used.</p>
-    <div className="grid grid-cols-4 gap-2 text-center text-sm">{[...room.peers, "You"].map((p, i) => <div key={p}>
-      <div className={`mx-auto grid h-14 w-14 place-items-center rounded-full text-lg font-bold text-white ${i === talking ? "animate-pulse ring-4 ring-cyan-400" : ""}`} style={{ background: grad }}>{p[0]}</div>{p}{p === "You" && hand ? " ✋" : ""}</div>)}</div>
+    <p className="text-xs text-slate-500">{liveMode ? `Live room connected (${shown.length} online). Audio voice calls need a WebRTC TURN server.` : "Simulation: no real people, and your microphone is not used."}</p>
+    <div className="grid grid-cols-4 gap-2 text-center text-sm">{shown.map((p, i) => <div key={p.key}>
+      <div className={`mx-auto grid h-14 w-14 place-items-center rounded-full text-lg font-bold text-white ${!liveMode && i === talking ? "animate-pulse ring-4 ring-cyan-400" : ""}`} style={{ background: grad }}>{(p.name || "?")[0].toUpperCase()}</div>
+      <div className="truncate">{p.name}{p.hand ? " ✋" : ""}{p.muted ? " 🔇" : ""}</div></div>)}</div>
     <div className={card}><p className="flex gap-2 font-bold text-violet-700"><Sparkles size={18} />Nesta AI co-host</p>
       <p className="mt-1">{quiet > 10 ? `Quiet for a while. Try this: ${PROMPTS[Math.floor(t / 30) % 3]}` : "Listening to the group."}</p>
       <p className="mt-2 text-sm text-slate-500">Group tip: say “I agree”, not “I am agree”.</p></div>
+    {liveMode && <div className={`${card} space-y-2`}>
+      <div className="max-h-36 space-y-1 overflow-y-auto text-sm">
+        {!chat.length && <p className="text-slate-400">Say hello to start chatting live.</p>}
+        {chat.map(m => <p key={m.id}><b>{m.name}:</b> {m.text}</p>)}
+      </div>
+      <div className="flex gap-2">
+        <input value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => e.key === "Enter" && sendMsg()} placeholder="Type a live message" aria-label="Live message" className="min-w-0 flex-1 rounded-full border border-slate-200 px-3 py-1.5 text-sm" />
+        <button onClick={sendMsg} disabled={!draft.trim()} aria-label="Send message" className={`${solid} flex items-center gap-1`}><Send size={14} /></button>
+      </div>
+    </div>}
     <div className="flex gap-2">
       <button onClick={() => setMuted(!muted)} aria-pressed={muted} className={`${btn} flex gap-1 border bg-white`}>{muted ? <><MicOff size={16} />Muted</> : <><Mic size={16} />Mic on</>}</button>
       <button onClick={() => setHand(!hand)} aria-pressed={hand} className={`${btn} flex gap-1 border bg-white`}><Hand size={16} />{hand ? "Lower hand" : "Raise hand"}</button>

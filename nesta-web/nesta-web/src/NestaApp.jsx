@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Mic, PhoneOff, Phone, Volume2, Send, Zap, Brain, AudioLines, X, Sparkles } from "lucide-react";
-import { Bell, BookOpen, Mic2, Wrench, NotebookPen, Menu, Info } from "lucide-react";
+import { Bell, BookOpen, Mic2, Wrench, NotebookPen, Menu, Info, User, LogOut, Star } from "lucide-react";
 import { LOGO, ICON, getLang, ALL } from "./data.js";
 import { SnapSpeak, InterviewLab, Rooms } from "./Features.jsx";
 import { Doc } from "./Legal.jsx";
@@ -8,6 +8,10 @@ import { ReplyHelper, Roleplay, VoiceDiary } from "./Extras.jsx";
 import NotificationManager from "./NotificationManager.jsx";
 import Copilot from "./Copilot.jsx";
 import { GetAppButton } from "./InstallAppBanner.jsx";
+import ReviewsModal from "./ReviewsModal.jsx";
+import { coachLocally } from "./coach.js";
+import { getSupabase, signInWithGoogle, sendMagicLink, signOutUser, fetchProfile, upsertProfile } from "./supabase.js";
+import { speakNatural, stopSpeaking, VOICES, getVoice, setVoice as saveVoice } from "./voice.js";
 
 /* ============ API & DB HOOKS ============ */
 // GEMINI: the key lives only on the server (GEMINI_API_KEY, see api/tutor.js). Never paste it here.
@@ -18,39 +22,13 @@ async function getNestaAIResponse(input, mode, nativeLanguage, userCategory, isC
       signal: AbortSignal.timeout(20000) });
     if (res.ok) return { ...(await res.json()), demo: false };
   } catch { /* no backend: demo simulator below */ }
-  return simulate(input, mode, nativeLanguage, isCodeSwitchEnabled);
+  return coachLocally(input, mode, nativeLanguage, isCodeSwitchEnabled);
 }
 // FIREBASE: setDoc(doc(db,"users",uid), userData)   SUPABASE: supabase.from("progress").upsert(userData)
 async function syncMistakeMemoryAndProgress(userData) {
   try { localStorage.setItem("nesta2", JSON.stringify(userData)); } catch { /* storage blocked */ }
 }
 const load = () => { try { return JSON.parse(localStorage.getItem("nesta2")) || {}; } catch { return {}; } };
-
-/* ============ DEMO SIMULATOR ============ */
-const RULES = [ // [pattern, fix, category, index of the translated tip]
-  [/\bi am agree\b/i, "I agree", "Verb use", 0],
-  [/\b(he|she|it) don't\b/i, "$1 doesn't", "Agreement", 1],
-  [/\bdidn't went\b/i, "didn't go", "Past tense", 2],
-  [/\bdiscuss about\b/i, "discuss", "Prepositions", 3],
-];
-const tonesFor = s => {
-  const t = s.replace(/[.!?]+$/, "");
-  return [`So, ${t}.`, `I'd like to say that ${t}.`, `I would like to share that ${t}.`];
-};
-function simulate(input, mode, lang, codeSwitch) {
-  const L = getLang(lang);
-  if (mode === "help") return { demo: true, lines: ["Could you please give me a moment?", "Sorry, could you repeat the question?", "Let me explain what I mean."] };
-  if (codeSwitch && /naan|romba|irundh|poren|mujhe|bahut|nenu|njan|\bmala\b|[^\u0000-\u024F\u2000-\u206F]/i.test(input)) {
-    const sample = /interview/i.test(input);
-    const english = sample ? "I went for an interview yesterday, and I was really nervous." : null;
-    return { demo: true, fix: english, tones: english && tonesFor(english), note: L.follow[0],
-      reply: english ? "Now you try. Repeat that sentence aloud." : "Demo mode translates only the interview example. Connect Gemini for any sentence." };
-  }
-  const r = RULES.find(x => x[0].test(input));
-  const fix = r && input.replace(r[0], r[1]);
-  return { demo: true, fix, category: r?.[2], note: r && L.tips[r[3]], tones: tonesFor(fix || input),
-    reply: r ? "Good try. Say the corrected sentence once." : "Nice. Tell me a little more." };
-}
 
 /* ============ CONTENT ============ */
 const DRILLS = {
@@ -68,12 +46,7 @@ const card = "rounded-2xl border border-slate-200/60 bg-white/80 backdrop-blur-m
 const btn = "rounded-full px-4 py-2 text-sm font-semibold transition active:scale-95 focus-visible:ring-2 focus-visible:ring-cyan-500";
 const grad = "linear-gradient(135deg,#06B6D4,#7C3AED,#F97316)";
 
-function speak(text) {
-  if (!window.speechSynthesis) return;
-  speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text); u.lang = "en-IN"; u.rate = 0.92; speechSynthesis.speak(u);
-  return u;
-}
+const speak = (text, onEnd) => speakNatural(text, { onEnd });
 const Say = ({ t }) => <button onClick={() => speak(t)} aria-label="Play pronunciation" className="shrink-0 p-1 text-violet-700"><Volume2 size={18} /></button>;
 
 function Fix({ said, r }) {
@@ -124,11 +97,73 @@ export default function NestaApp() {
   const [shadow, setShadow] = useState({ i: 0, score: null });
   const [answer, setAnswer] = useState({});
   const [error, setError] = useState("");
-  const sr = useRef(null), live = useRef(false), run = useRef(0);
+  const [user, setUser] = useState(null);
+  const [sbReady, setSbReady] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authEmail, setAuthEmail] = useState("");
+  const [authMsg, setAuthMsg] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [reviewsOpen, setReviewsOpen] = useState(false);
+  const [voice, setVoiceState] = useState(getVoice);
+  const sr = useRef(null), live = useRef(false), run = useRef(0), remoteHydrated = useRef(false);
+  const changeVoice = (v) => { setVoiceState(v); saveVoice(v); speakNatural("Hi, I am Nesta. Let us practise English together.", { voice: v }); };
 
-  useEffect(() => { syncMistakeMemoryAndProgress({ lang, track, weak }); }, [lang, track, weak]);
+  useEffect(() => {
+    let active = true;
+    let sub = null;
+    getSupabase().then((sb) => {
+      if (!active || !sb) return;
+      setSbReady(true);
+      sb.auth.getSession().then(({ data }) => {
+        if (active) setUser(data?.session?.user || null);
+      });
+      const res = sb.auth.onAuthStateChange((_event, session) => {
+        if (active) {
+          remoteHydrated.current = false;
+          setUser(session?.user || null);
+        }
+      });
+      sub = res.data.subscription;
+    });
+    return () => { active = false; sub?.unsubscribe(); };
+  }, []);
 
-  const stop = () => { run.current++; live.current = false; sr.current?.abort(); window.speechSynthesis?.cancel(); setCall(false); setRec(false); setBusy(false); setError(""); };
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    let channel = null;
+    (async () => {
+      const p = await fetchProfile(user.id);
+      if (active && p) {
+        if (p.lang) setLang(p.lang);
+        if (p.track) setTrack(p.track);
+        if (p.weak && typeof p.weak === "object") setWeak(p.weak);
+      }
+      if (active) remoteHydrated.current = true;
+      const sb = await getSupabase();
+      if (!active || !sb) return;
+      channel = sb
+        .channel(`profile:${user.id}`)
+        .on("postgres_changes", { event: "*", schema: "public", table: "profiles", filter: `id=eq.${user.id}` }, (payload) => {
+          const row = payload.new;
+          if (!row) return;
+          if (row.lang) setLang(row.lang);
+          if (row.track) setTrack(row.track);
+          if (row.weak && typeof row.weak === "object") setWeak(row.weak);
+        })
+        .subscribe();
+    })();
+    return () => { active = false; if (channel) getSupabase().then((sb) => sb?.removeChannel(channel)); };
+  }, [user]);
+
+  useEffect(() => {
+    syncMistakeMemoryAndProgress({ lang, track, weak });
+    if (!user || !remoteHydrated.current) return;
+    const t = setTimeout(() => { upsertProfile(user.id, { lang, track, weak }).catch(() => {}); }, 500);
+    return () => clearTimeout(t);
+  }, [lang, track, weak, user]);
+
+  const stop = () => { run.current++; live.current = false; sr.current?.abort(); stopSpeaking(); setCall(false); setRec(false); setBusy(false); setError(""); };
   useEffect(() => stop, []);
 
   // One utterance. The browser ends it by itself after silence.
@@ -136,7 +171,7 @@ export default function NestaApp() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { setError("Voice is not supported in this browser. Use Chrome, or Text chat."); return stopCallOnly(); }
     sr.current?.abort();
-    window.speechSynthesis?.cancel();
+    stopSpeaking();
     const r = new SR(), id = run.current; sr.current = r; r.lang = "en-IN";
     let heard = "";
     r.onresult = e => { heard = [...e.results].map(x => x[0].transcript).join(" "); };
@@ -155,9 +190,9 @@ export default function NestaApp() {
       setMsgs(m => [...m.slice(-19), { said, r }]);
       if (r.fix && r.category) setWeak(w => ({ ...w, [r.category]: (w[r.category] || 0) + 1 }));
       if (mode !== "chat") {
-        const u = speak(r.fix ? `${r.fix}. ${r.reply}` : r.reply);
-        const next = () => { if (live.current && id === run.current) loop(); };
-        if (u) { u.onend = next; u.onerror = next; }
+        speak(r.fix ? `${r.fix}. ${r.reply}` : r.reply, () => {
+          if (live.current && id === run.current) loop();
+        });
       }
     } catch { setError("No reply. Check your connection and try again."); }
     finally { if (id === run.current) setBusy(false); }
@@ -177,10 +212,56 @@ export default function NestaApp() {
     setShadow(s => ({ ...s, score: Math.round(100 * want.filter(w => got.includes(w)).length / want.length) }));
   });
 
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true); setAuthMsg("");
+    const { error: e } = await signInWithGoogle();
+    if (e) setAuthMsg(e.message || "Could not start Google sign-in.");
+    setAuthBusy(false);
+  };
+  const handleMagicLink = async () => {
+    if (!authEmail.trim()) return;
+    setAuthBusy(true); setAuthMsg("");
+    const { error: e } = await sendMagicLink(authEmail);
+    setAuthMsg(e ? (e.message || "Could not send sign-in link.") : "Check your email for the sign-in link.");
+    setAuthBusy(false);
+  };
+  const handleSignOut = async () => {
+    await signOutUser();
+    setAuthOpen(false);
+    setAuthMsg("");
+  };
+
+  const authModal = authOpen && (
+    <div className="fixed inset-0 z-30 flex items-end justify-center bg-slate-900/40 sm:items-center" onClick={() => setAuthOpen(false)}>
+      <div role="dialog" aria-modal="true" aria-label="Account" onClick={e => e.stopPropagation()} className="w-full max-w-sm space-y-3 rounded-t-3xl bg-white p-5 sm:rounded-2xl" style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))" }}>
+        <button onClick={() => setAuthOpen(false)} aria-label="Close" className="float-right"><X /></button>
+        <h2 className="font-bold">{user ? "Your account" : "Sign in to sync progress"}</h2>
+        {user ? (
+          <div className="space-y-3 text-sm">
+            <p className="rounded-xl bg-slate-100 p-3 font-medium">{user.email || user.user_metadata?.full_name || "Signed in"}</p>
+            <button onClick={handleSignOut} className={`${btn} flex w-full items-center justify-center gap-2 border border-red-200 text-red-600`}><LogOut size={16} />Sign out</button>
+          </div>
+        ) : !sbReady ? (
+          <p className="text-sm text-slate-500">Cloud sign-in is currently unavailable. Please try again in a moment.</p>
+        ) : (
+          <div className="space-y-3">
+            <button onClick={handleGoogleSignIn} disabled={authBusy} className={`${btn} w-full bg-indigo-950 text-white disabled:opacity-40`}>Continue with Google</button>
+            <div className="flex gap-2">
+              <input type="email" value={authEmail} onChange={e => setAuthEmail(e.target.value)} placeholder="you@example.com" aria-label="Email address" className="min-w-0 flex-1 rounded-full border border-slate-200 px-4 py-2 text-sm" />
+              <button onClick={handleMagicLink} disabled={authBusy || !authEmail.trim()} className={`${btn} border border-slate-200 disabled:opacity-40`}>Send link</button>
+            </div>
+            {authMsg && <p role="status" className="text-xs text-slate-600">{authMsg}</p>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
   const header = (
     <header className="flex items-center gap-3 border-b border-slate-200/60 bg-white/80 px-4 py-2">
       <img src={ICON} alt="NESTA" className="h-11 w-11 rounded-xl" style={{ boxShadow: "0 0 18px #7C3AED66" }} />
       <div className="mr-auto leading-tight"><b className="text-lg tracking-wide">NESTA</b><div className="text-xs text-slate-500">BY WEBNEST</div></div>
+      <button onClick={() => { setAuthMsg(""); setAuthOpen(true); }} aria-label="Account" className={`rounded-full border border-slate-200 p-2 ${user ? "bg-violet-50 text-violet-700" : "text-slate-600"}`}><User size={18} /></button>
       {track && <button onClick={() => setBell(!bell)} aria-label="Reminders" aria-expanded={bell} className="rounded-full border border-slate-200 p-2 text-violet-700"><Bell size={18} /></button>}
       <GetAppButton />
       {track && <button onClick={() => { stop(); setTrack(""); setLang(""); }} className={`${btn} border border-slate-200`}>{getLang(lang).native}</button>}
@@ -200,6 +281,7 @@ export default function NestaApp() {
               <button key={l.k} onClick={() => setLang(l.k)} className={card}><b dir="auto">{l.native}</b><div className="text-xs text-slate-500">{l.name}</div></button>)}
         </div>
       </main>
+      {authModal}
     </div>
   );
 
@@ -213,22 +295,24 @@ export default function NestaApp() {
         {group[2].length > 1 && <div className="flex flex-wrap gap-2">{group[2].map(n => <button key={n} onClick={() => { stop(); setTab(n); }} className={`${btn} ${tab === n ? "bg-violet-700 text-white" : "border border-slate-200 bg-white"}`}>{n}</button>)}</div>}
         {tab === "Snap & Speak" && <SnapSpeak lang={lang} track={track} />}
         {tab === "Interview & Viva Lab" && <InterviewLab lang={lang} />}
-        {tab === "Practice Rooms" && <Rooms track={track} />}
+        {tab === "Practice Rooms" && <Rooms track={track} user={user} />}
         {tab === "Live Interview Copilot" && <Copilot />}
         {tab === "Reply Helper" && <ReplyHelper lang={lang} />}
         {tab === "Roleplay Adventures" && <Roleplay lang={lang} track={track} />}
-        {tab === "Voice Diary" && <VoiceDiary lang={lang} />}
+        {tab === "Voice Diary" && <VoiceDiary lang={lang} user={user} />}
         {tab === "Learn" && <>
         <nav className="grid grid-cols-3 rounded-full bg-slate-100 p-1">
           {MODES.map(([k, n]) => <button key={k} onClick={() => { stop(); setMode(k); }} className={`${btn} ${mode === k ? "bg-white shadow" : "text-slate-500"}`}>{n}</button>)}
         </nav>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <label className="mr-auto flex items-center gap-2"><input type="checkbox" checked={mix} onChange={e => setMix(e.target.checked)} />Mix {getLang(lang).name} + English</label>
+          <select value={voice} onChange={e => changeVoice(e.target.value)} aria-label="Voice" className={`${btn} border border-slate-200 bg-white pr-2`}>
+            {VOICES.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+          </select>
           <button onClick={() => open("shadow")} className={`${btn} flex gap-1 bg-white border border-slate-200`}><AudioLines size={16} />Shadow practice</button>
           <button onClick={() => open("weak")} className={`${btn} flex gap-1 bg-white border border-slate-200`}><Brain size={16} />My weak spots</button>
         </div>
         {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
-        {last?.r.demo && <p className="text-xs text-slate-500">Demo replies. Connect Gemini for real corrections.</p>}
 
         {mode === "call" ? (
           <section className="flex flex-col items-center gap-4 py-6 text-center">
@@ -272,7 +356,9 @@ export default function NestaApp() {
         <div role="dialog" aria-modal="true" aria-label="Menu" onClick={e => e.stopPropagation()} className="w-full max-w-lg space-y-3 rounded-t-3xl bg-white p-5" style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))" }}>
           <button onClick={() => setMenu("")} aria-label="Close" className="float-right"><X /></button>
           <h2 className="font-bold">{menu === "list" ? "Menu" : ""}</h2>
-          {menu === "list" ? <div className="space-y-2"><button onClick={() => setMenu("about")} className="flex w-full items-center gap-3 rounded-2xl border border-slate-200 p-4 font-semibold"><Info size={20} className="text-violet-700" />About</button>
+          {menu === "list" ? <div className="space-y-2">
+            <button onClick={() => { setMenu(""); setReviewsOpen(true); }} className="flex w-full items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 p-4 font-semibold text-slate-900"><Star size={20} className="fill-amber-400 text-amber-400" />Rate &amp; Review NESTA</button>
+            <button onClick={() => setMenu("about")} className="flex w-full items-center gap-3 rounded-2xl border border-slate-200 p-4 font-semibold"><Info size={20} className="text-violet-700" />About</button>
             {[["terms", "Terms and Conditions"], ["privacy", "Privacy Policy"]].map(([k, n]) => <button key={k} onClick={() => setMenu(k)} className="w-full rounded-2xl border border-slate-200 p-4 text-left font-semibold">{n}</button>)}
             <button onClick={() => { if (menu && window.confirm("Delete all NESTA data saved on this device?")) { stop(); localStorage.clear(); location.reload(); } }} className="w-full rounded-2xl border border-red-200 p-4 text-left font-semibold text-red-600">Delete my data</button></div>
             : menu !== "about" ? <div className="max-h-96 overflow-y-auto"><Doc id={menu} /><button onClick={() => setMenu("list")} className={`${btn} mt-3 border border-slate-200`}>Back</button></div>
@@ -320,6 +406,8 @@ export default function NestaApp() {
           </>}
         </div>
       </div>}
+      {reviewsOpen && <ReviewsModal user={user} onClose={() => setReviewsOpen(false)} />}
+      {authModal}
     </div>
   );
 }
