@@ -1,0 +1,12 @@
+{
+  "name": "nesta",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-30",
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "./nesta-web/nesta-web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  }
+}
