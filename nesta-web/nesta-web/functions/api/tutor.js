@@ -1,4 +1,4 @@
-const FALLBACK_MODEL = "gemini-helium";
+const FALLBACK_MODEL = "gemini-2.5-flash";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -30,10 +30,11 @@ STRICT RULES:
 2. If the learner makes ANY grammar, tense, preposition, article, agreement, spelling, word-choice, or Indian-English mistake, put the exact natural corrected English sentence in "fix" and explain WHAT was wrong and WHY strictly in simple ${language} inside "note".
 3. If the learner writes in ${language} or mixes ${language} with English (Tanglish/Hinglish/etc.), translate it into natural spoken English in "fix" and explain a useful tip in ${language} inside "note".
 4. If the learner's English is already correct, set "fix" to null, set "category" to null, optionally share a short vocabulary/fluency tip in ${language} inside "note", and in "reply" teach one next-step English question or challenge related to their topic. NEVER say generic filler like "Nice, tell me more."
-5. Keep "reply" concise (1-2 friendly English sentences suitable to be spoken aloud).
+5. LANGUAGE OF "reply": if the learner writes in ${language} (native script or romanized, e.g. "talk in Tamil", "Tamil la pesu", "enna pandra") OR asks you to speak in ${language}, then "reply" MUST be BILINGUAL: give the English sentence to say in quotes AND explain it in simple ${language} — e.g. "இதை English-ல இப்படி சொல்லுங்க: \\"I went to the shop.\\" (நான் கடைக்குப் போனேன்.)". Keep it short (1-2 sentences). Once they ask for ${language}, keep replying this bilingual way until they ask to switch back. Otherwise keep "reply" in short, simple spoken English.
+6. Keep "reply" concise (1-2 friendly sentences suitable to be spoken aloud).
 
 Return JSON only with this exact schema:
-{"fix": string|null, "category": "Verb use"|"Agreement"|"Past tense"|"Prepositions"|"Articles"|"Word choice"|"Natural phrasing"|"Time phrases"|"Plurals"|"Tense"|"Introductions"|"Translation"|"Lesson"|null, "note": string (strictly in ${language}, clear and gentle), "tones": [casual English, polite English, professional English], "reply": string (short spoken English coaching reply)}`;
+{"fix": string|null, "category": "Verb use"|"Agreement"|"Past tense"|"Prepositions"|"Articles"|"Word choice"|"Natural phrasing"|"Time phrases"|"Plurals"|"Tense"|"Introductions"|"Translation"|"Lesson"|null, "note": string (strictly in ${language}, clear and gentle), "tones": [casual English, polite English, professional English], "reply": string (bilingual English + ${language} when rule 5 applies, otherwise short English)}`;
 
   try {
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
